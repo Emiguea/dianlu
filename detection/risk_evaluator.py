@@ -1,4 +1,4 @@
-from typing import Dict, Tuple
+from typing import Dict, Tuple, Optional
 from config import RISK_LEVELS, DETECT_CLASSES
 
 
@@ -15,12 +15,25 @@ MEDIUM_RISK_DEFECTS = [
     "树木隐患"
 ]
 
+CRITICAL_DISTANCE_M = 0.5
+WARNING_DISTANCE_M = 1.0
+CAUTION_DISTANCE_M = 2.0
+
 
 class RiskEvaluator:
     @staticmethod
-    def evaluate(confidence: float, class_name: str, 
-                 bbox: Tuple[int, int, int, int], 
-                 image_size: Tuple[int, int] = (640, 640)) -> Dict:
+    def evaluate_with_distance(
+        confidence: float,
+        class_name: str,
+        bbox: Tuple[int, int, int, int],
+        image_size: Tuple[int, int] = (640, 640),
+        distance_min_m: Optional[float] = None,
+        distance_avg_m: Optional[float] = None,
+        wire_contact: bool = False,
+        tower_contact: bool = False,
+        is_above_crossarm: bool = False,
+        channel_overlap: Optional[float] = None
+    ) -> Dict:
         x1, y1, x2, y2 = bbox
         bbox_width = x2 - x1
         bbox_height = y2 - y1
@@ -34,16 +47,100 @@ class RiskEvaluator:
         confidence_factor = RiskEvaluator._get_confidence_factor(confidence)
         size_factor = RiskEvaluator._get_size_factor(area_ratio)
         
-        risk_score = base_risk * confidence_factor * size_factor
+        distance_factor = 1.0
+        distance_bonus = 0.0
+        risk_reason = []
+        
+        if class_name == "风筝":
+            if wire_contact:
+                distance_factor = 2.0
+                risk_reason.append("风筝挂线接触")
+            elif distance_min_m is not None:
+                if distance_min_m < CRITICAL_DISTANCE_M:
+                    distance_factor = 1.8
+                    risk_reason.append(f"风筝距导线{distance_min_m:.2f}m<0.5m")
+                elif distance_min_m < WARNING_DISTANCE_M:
+                    distance_factor = 1.4
+                    risk_reason.append(f"风筝距导线{distance_min_m:.2f}m<1.0m")
+                elif distance_min_m < CAUTION_DISTANCE_M:
+                    distance_factor = 1.1
+                    risk_reason.append(f"风筝距导线{distance_min_m:.2f}m<2.0m")
+        
+        elif class_name == "鸟巢":
+            if is_above_crossarm:
+                distance_factor = 0.8
+                risk_reason.append("鸟巢在横担上方-一般")
+            elif tower_contact:
+                distance_factor = 1.2
+                risk_reason.append("鸟巢接触杆塔")
+            elif distance_min_m is not None:
+                if distance_min_m < WARNING_DISTANCE_M:
+                    distance_factor = 1.3
+                    risk_reason.append(f"鸟巢距杆塔{distance_min_m:.2f}m")
+        
+        elif class_name == "树木隐患":
+            if distance_min_m is not None:
+                if distance_min_m < CRITICAL_DISTANCE_M:
+                    distance_factor = 1.7
+                    risk_reason.append(f"树木距导线{distance_min_m:.2f}m<0.5m")
+                elif distance_min_m < WARNING_DISTANCE_M:
+                    distance_factor = 1.3
+                    risk_reason.append(f"树木距导线{distance_min_m:.2f}m<1.0m")
+        
+        elif class_name in HIGH_RISK_DEFECTS:
+            if distance_min_m is not None and distance_min_m < WARNING_DISTANCE_M:
+                distance_factor = 1.2
+                risk_reason.append(f"缺陷位于关键区域")
+        
+        if channel_overlap is not None:
+            if channel_overlap < 0.3:
+                distance_factor *= 0.7
+                risk_reason.append(f"通道重叠率{channel_overlap:.1%}较低")
+        
+        risk_score = base_risk * confidence_factor * size_factor * distance_factor
+        risk_score = min(1.0, risk_score)
         
         risk_level, risk_name, color = RiskEvaluator._score_to_level(risk_score)
+        
+        if class_name == "风筝" and wire_contact:
+            risk_level = "critical"
+            risk_name = RISK_LEVELS["critical"]["name"]
+            color = RISK_LEVELS["critical"]["color"]
+            risk_score = 1.0
+        elif class_name == "风筝" and distance_min_m is not None and distance_min_m < CRITICAL_DISTANCE_M:
+            risk_level = "critical"
+            risk_name = RISK_LEVELS["critical"]["name"]
+            color = RISK_LEVELS["critical"]["color"]
+        elif class_name == "鸟巢" and is_above_crossarm:
+            risk_level = "medium"
+            risk_name = RISK_LEVELS["medium"]["name"]
+            color = RISK_LEVELS["medium"]["color"]
         
         return {
             "risk_level": risk_level,
             "risk_name": risk_name,
             "risk_score": risk_score,
-            "color": color
+            "color": color,
+            "risk_reasons": risk_reason,
+            "distance_used": distance_min_m is not None
         }
+    
+    @staticmethod
+    def evaluate(confidence: float, class_name: str, 
+                 bbox: Tuple[int, int, int, int], 
+                 image_size: Tuple[int, int] = (640, 640)) -> Dict:
+        return RiskEvaluator.evaluate_with_distance(
+            confidence=confidence,
+            class_name=class_name,
+            bbox=bbox,
+            image_size=image_size,
+            distance_min_m=None,
+            distance_avg_m=None,
+            wire_contact=False,
+            tower_contact=False,
+            is_above_crossarm=False,
+            channel_overlap=None
+        )
     
     @staticmethod
     def _get_base_risk(class_name: str) -> float:
@@ -94,3 +191,13 @@ class RiskEvaluator:
     @staticmethod
     def get_risk_name(risk_level: str) -> str:
         return RISK_LEVELS.get(risk_level, RISK_LEVELS["low"])["name"]
+    
+    @staticmethod
+    def get_risk_description(risk_level: str) -> str:
+        descriptions = {
+            "critical": "紧急隐患 - 需要立即处理",
+            "high": "高风险隐患 - 需要尽快处理",
+            "medium": "一般隐患 - 需要定期检查",
+            "low": "低风险 - 记录观察即可"
+        }
+        return descriptions.get(risk_level, "未知风险等级")

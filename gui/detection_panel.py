@@ -1,3 +1,4 @@
+import threading
 from PyQt5.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QGroupBox,
     QPushButton, QSlider, QLabel, QSpinBox,
@@ -24,7 +25,12 @@ class DetectionThread(QThread):
         self.file_type = file_type
         self.confidence = confidence
         self.iou = iou
-        self.is_running = True
+        self._is_running = threading.Event()
+        self._is_running.set()
+    
+    @property
+    def is_running(self):
+        return self._is_running.is_set()
     
     def run(self):
         try:
@@ -35,7 +41,7 @@ class DetectionThread(QThread):
                 self.detection_finished.emit(image, detections)
             else:
                 def video_callback(frame, total, dets, img):
-                    if not self.is_running:
+                    if not self._is_running.is_set():
                         return
                     self.progress_updated.emit(frame, total)
                 
@@ -48,7 +54,7 @@ class DetectionThread(QThread):
             self.error_occurred.emit(str(e))
     
     def stop(self):
-        self.is_running = False
+        self._is_running.clear()
 
 
 class DetectionPanel(QWidget):

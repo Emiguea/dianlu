@@ -17,6 +17,8 @@ class CameraCalibration:
     fy: float = 500.0
     cx: float = 320.0
     cy: float = 320.0
+    working_distance_m: float = 10.0
+    default_meters_per_pixel: float = 0.01
     dist_coeffs: np.ndarray = None
     
     def __post_init__(self):
@@ -31,6 +33,22 @@ class CameraCalibration:
             [0, 0, 1]
         ], dtype=np.float32)
     
+    def calculate_meters_per_pixel(self, distance_m: Optional[float] = None) -> float:
+        if distance_m is None:
+            distance_m = self.working_distance_m
+        
+        if self.focal_length_px <= 0 or self.sensor_width_mm <= 0:
+            return self.default_meters_per_pixel
+        
+        fov_width_m = (distance_m * self.sensor_width_mm) / (self.focal_length_px * 1000.0)
+        
+        if self.image_width_px <= 0:
+            return self.default_meters_per_pixel
+        
+        meters_per_pixel = fov_width_m / self.image_width_px
+        
+        return meters_per_pixel
+    
     def to_dict(self) -> Dict:
         return {
             'focal_length_px': self.focal_length_px,
@@ -41,7 +59,9 @@ class CameraCalibration:
             'fx': self.fx,
             'fy': self.fy,
             'cx': self.cx,
-            'cy': self.cy
+            'cy': self.cy,
+            'working_distance_m': self.working_distance_m,
+            'default_meters_per_pixel': self.default_meters_per_pixel
         }
     
     @classmethod
@@ -55,7 +75,9 @@ class CameraCalibration:
             fx=data.get('fx', 500.0),
             fy=data.get('fy', 500.0),
             cx=data.get('cx', 320.0),
-            cy=data.get('cy', 320.0)
+            cy=data.get('cy', 320.0),
+            working_distance_m=data.get('working_distance_m', 10.0),
+            default_meters_per_pixel=data.get('default_meters_per_pixel', 0.01)
         )
 
 
@@ -68,6 +90,8 @@ class DistanceEstimate:
     wire_contact: bool
     tower_contact: bool
     is_above_crossarm: bool = False
+    meters_per_pixel_used: float = 0.01
+    calibration_method: str = "default"
 
 
 class DistanceEstimator:
@@ -77,6 +101,7 @@ class DistanceEstimator:
     
     def __init__(self, calibration: Optional[CameraCalibration] = None):
         self.calibration = calibration or CameraCalibration()
+        self._reference_object_cache: Dict[str, Tuple[float, float]] = {}
     
     def load_calibration(self, file_path: str) -> bool:
         if not os.path.exists(file_path):
@@ -98,6 +123,62 @@ class DistanceEstimator:
             return True
         except Exception:
             return False
+    
+    def set_working_distance(self, distance_m: float):
+        if distance_m > 0:
+            self.calibration.working_distance_m = distance_m
+    
+    def set_default_meters_per_pixel(self, meters_per_pixel: float):
+        if meters_per_pixel > 0:
+            self.calibration.default_meters_per_pixel = meters_per_pixel
+    
+    def estimate_object_distance(self, 
+                                  object_size_px: float,
+                                  object_size_m: float) -> Optional[float]:
+        if object_size_px <= 0 or object_size_m <= 0:
+            return None
+        
+        if self.calibration.focal_length_px <= 0:
+            return None
+        
+        distance_m = (self.calibration.focal_length_px * object_size_m * 1000.0) / object_size_px
+        distance_m = distance_m / 1000.0
+        
+        return distance_m
+    
+    def get_meters_per_pixel(self, 
+                              reference_object_size_px: Optional[float] = None,
+                              reference_object_size_m: float = STANDARD_WIRE_DIAMETER_M,
+                              working_distance_m: Optional[float] = None) -> Tuple[float, str]:
+        if reference_object_size_px and reference_object_size_px > 0:
+            meters_per_pixel = reference_object_size_m / reference_object_size_px
+            return meters_per_pixel, "reference_object"
+        
+        if working_distance_m is None:
+            working_distance_m = self.calibration.working_distance_m
+        
+        if self.calibration.focal_length_px > 0 and self.calibration.sensor_width_mm > 0:
+            meters_per_pixel = self.calibration.calculate_meters_per_pixel(working_distance_m)
+            return meters_per_pixel, "focal_length"
+        
+        return self.calibration.default_meters_per_pixel, "default"
+    
+    def pixels_to_meters(self, pixel_distance: float,
+                         reference_object_size_px: Optional[float] = None,
+                         reference_object_size_m: float = STANDARD_WIRE_DIAMETER_M,
+                         working_distance_m: Optional[float] = None) -> Tuple[float, str]:
+        if pixel_distance <= 0:
+            return 0.0, "zero_distance"
+        
+        meters_per_pixel, method = self.get_meters_per_pixel(
+            reference_object_size_px,
+            reference_object_size_m,
+            working_distance_m
+        )
+        
+        actual_distance_m = pixel_distance * meters_per_pixel
+        
+        return actual_distance_m, method
     
     @staticmethod
     def point_to_line_distance(point: Tuple[int, int],
@@ -225,25 +306,14 @@ class DistanceEstimator:
         
         return False
     
-    def pixels_to_meters(self, pixel_distance: float,
-                         reference_object_size_px: Optional[float] = None,
-                         reference_object_size_m: float = STANDARD_WIRE_DIAMETER_M) -> float:
-        if reference_object_size_px and reference_object_size_px > 0:
-            meters_per_pixel = reference_object_size_m / reference_object_size_px
-            return pixel_distance * meters_per_pixel
-        
-        focal_length = self.calibration.focal_length_px
-        if focal_length <= 0:
-            return pixel_distance * 0.01
-        
-        return pixel_distance * 0.01
-    
     def estimate_distance(self,
                           detection_bbox: Tuple[int, int, int, int],
                           wire_lines: List[Tuple[Tuple[int, int], Tuple[int, int]]],
                           tower_regions: List[Tuple[int, int, int, int]],
                           insulator_regions: List[Tuple[int, int, int, int]],
-                          reference_size_px: Optional[float] = None) -> DistanceEstimate:
+                          reference_size_px: Optional[float] = None,
+                          reference_size_m: float = STANDARD_WIRE_DIAMETER_M,
+                          working_distance_m: Optional[float] = None) -> DistanceEstimate:
         wire_dist_px, all_wire_dists = self.bbox_to_lines_min_distance(detection_bbox, wire_lines)
         tower_dist_px, all_tower_dists = self.bbox_to_bboxes_distance(detection_bbox, tower_regions)
         insulator_dist_px, all_insulator_dists = self.bbox_to_bboxes_distance(detection_bbox, insulator_regions)
@@ -263,9 +333,13 @@ class DistanceEstimator:
         max_dist_px = max(all_dists_px)
         avg_dist_px = sum(all_dists_px) / len(all_dists_px)
         
-        min_dist_m = self.pixels_to_meters(min_dist_px, reference_size_px)
-        max_dist_m = self.pixels_to_meters(max_dist_px, reference_size_px)
-        avg_dist_m = self.pixels_to_meters(avg_dist_px, reference_size_px)
+        meters_per_pixel, method = self.get_meters_per_pixel(
+            reference_size_px, reference_size_m, working_distance_m
+        )
+        
+        min_dist_m = min_dist_px * meters_per_pixel
+        max_dist_m = max_dist_px * meters_per_pixel
+        avg_dist_m = avg_dist_px * meters_per_pixel
         
         wire_contact = wire_dist_px < 5.0
         tower_contact = tower_dist_px < 5.0
@@ -279,7 +353,9 @@ class DistanceEstimator:
             pixel_distance=min_dist_px,
             wire_contact=wire_contact,
             tower_contact=tower_contact,
-            is_above_crossarm=is_above_crossarm
+            is_above_crossarm=is_above_crossarm,
+            meters_per_pixel_used=meters_per_pixel,
+            calibration_method=method
         )
     
     def estimate_multiple_distances(self,
@@ -287,14 +363,17 @@ class DistanceEstimator:
                                      wire_lines: List[Tuple[Tuple[int, int], Tuple[int, int]]],
                                      tower_regions: List[Tuple[int, int, int, int]],
                                      insulator_regions: List[Tuple[int, int, int, int]],
-                                     reference_size_px: Optional[float] = None) -> List[Dict]:
+                                     reference_size_px: Optional[float] = None,
+                                     reference_size_m: float = STANDARD_WIRE_DIAMETER_M,
+                                     working_distance_m: Optional[float] = None) -> List[Dict]:
         results = []
         
         for det in detections:
             bbox = (det['x1'], det['y1'], det['x2'], det['y2'])
             
             distance_est = self.estimate_distance(
-                bbox, wire_lines, tower_regions, insulator_regions, reference_size_px
+                bbox, wire_lines, tower_regions, insulator_regions,
+                reference_size_px, reference_size_m, working_distance_m
             )
             
             det_with_distance = det.copy()
@@ -305,7 +384,9 @@ class DistanceEstimator:
                 'pixel_distance': distance_est.pixel_distance,
                 'wire_contact': distance_est.wire_contact,
                 'tower_contact': distance_est.tower_contact,
-                'is_above_crossarm': distance_est.is_above_crossarm
+                'is_above_crossarm': distance_est.is_above_crossarm,
+                'meters_per_pixel': distance_est.meters_per_pixel_used,
+                'calibration_method': distance_est.calibration_method
             })
             
             results.append(det_with_distance)
@@ -326,6 +407,7 @@ class DistanceEstimator:
         distance_m = detection.get('distance_min_m', 0)
         wire_contact = detection.get('wire_contact', False)
         is_above_crossarm = detection.get('is_above_crossarm', False)
+        calibration_method = detection.get('calibration_method', 'default')
         
         if wire_contact:
             status_text = "CONTACT!"
@@ -337,6 +419,8 @@ class DistanceEstimator:
         label = f"Dist: {status_text}"
         if is_above_crossarm:
             label += " [ABOVE]"
+        if calibration_method != 'default':
+            label += f" [{calibration_method}]"
         
         cv2.putText(overlay, label, (x1, y1 - 25),
                    cv2.FONT_HERSHEY_SIMPLEX, 0.5, text_color, 2)
